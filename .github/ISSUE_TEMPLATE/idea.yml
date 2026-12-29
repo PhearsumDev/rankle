@@ -1,0 +1,11 @@
+name: I have an idea
+description: Something Rankle could do
+labels: [enhancement]
+body:
+  - type: textarea
+    id: idea
+    attributes:
+      label: What would you like?
+      description: If it solves a problem you're having, say what the problem is.
+    validations:
+      required: true
