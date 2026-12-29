@@ -1,0 +1,147 @@
+# Releases Rankle: a version tag, a GitHub release and a CurseForge upload.
+#
+# To release, bump the version in Rankle.toc and Rankle.lua, add its changelog
+# entry, and merge main into the release branch. A pull request on the website or
+# git push origin main:release  both work.
+# Publishing a release on the website with a new tag like v0.7.3 works too.
+# Pushing to main never publishes anything.
+#
+# Needs one repository secret called CF_API_TOKEN (Settings > Secrets and
+# variables > Actions). Never paste the token in this file: this repo is public.
+#
+# To check the setup without publishing anything, open the Actions tab, pick
+# Release and press Run workflow.
+name: Release
+on:
+  push:
+    branches: [release]
+    tags: ["v*"]
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency: release
+env:
+  CF_PROJECT_ID: "1708184"
+  ADDON: Rankle
+  TITLE: Rankle
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check the version
+        run: |
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            v="${GITHUB_REF_NAME#v}"
+          else
+            v=$(sed -n 's/^## Version: *//p' "$ADDON/$ADDON.toc" | tr -d '\r')
+          fi
+          publish=false
+          if [ "$GITHUB_EVENT_NAME" = push ]; then publish=true; fi
+          # From the release branch, each version goes out once. Re-running a failed
+          # release of the same commit is fine.
+          if [ "$publish" = true ] && [ "$GITHUB_REF_TYPE" = branch ]; then
+            old=$(git ls-remote origin "refs/tags/v$v" "refs/tags/v$v^{}" | tail -1 | cut -f1)
+            if [ -n "$old" ] && { [ "$old" != "$GITHUB_SHA" ] || [ "$GITHUB_RUN_ATTEMPT" = 1 ]; }; then
+              echo "::error::$v is already released. Bump the version in the TOC first"
+              exit 1
+            fi
+          fi
+          echo "VERSION=$v" >> "$GITHUB_ENV"
+          echo "PUBLISH=$publish" >> "$GITHUB_ENV"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Run the tests
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y fontconfig fonts-dejavu-extra
+          pip install lupa pillow
+          python test/run.py
+      - name: Build the zip
+        run: bash tools/build.sh "$VERSION"
+      - name: Check CurseForge
+        env:
+          CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
+        run: |
+          api=https://wow.curseforge.com/api
+          if [ -z "$CF_API_TOKEN" ]; then
+            echo "::error::Add a repository secret called CF_API_TOKEN first"
+            exit 1
+          fi
+
+          # CurseForge's own list of game versions. This also checks the token.
+          curl -sS --retry 3 -H "X-Api-Token: $CF_API_TOKEN" -o versions.json "$api/game/wow/versions"
+          if ! jq -e 'type == "array" and length > 0' versions.json > /dev/null 2>&1; then
+            echo "::error::CurseForge didn't accept the token"
+            exit 1
+          fi
+
+          # Turn the TOC's Interface numbers into CurseForge game versions
+          ids=""
+          for i in $(sed -n 's/^## Interface: *//p' "$ADDON/$ADDON.toc" | tr -d '\r' | tr ',' ' '); do
+            case $i in
+              11???) type=67408 ;;  # Classic Era
+              16???) type=88568 ;;  # Forever
+              20???) type=73246 ;;  # Burning Crusade
+              30???) type=73713 ;;  # Wrath
+              380??) type=81212 ;;  # Titan Reforged
+              40???) type=77522 ;;  # Cataclysm
+              50???) type=79434 ;;  # Mists
+              *) echo "$i is retail, so it's left out"; continue ;;
+            esac
+            name="$((i / 10000)).$((i / 100 % 100)).$((i % 100))"
+            id=$(jq -r --arg n "$name" --argjson t "$type" \
+              'first(.[] | select(.gameVersionTypeID == $t and .name == $n) | .id) // empty' versions.json)
+            if [ -n "$id" ]; then
+              echo "$i is $name on CurseForge"
+              ids="$ids $id"
+            else
+              echo "::warning::CurseForge doesn't list $name ($i), so it's left out"
+            fi
+          done
+          if [ -z "$ids" ]; then
+            echo "::error::None of the TOC's Interface numbers are on CurseForge"
+            exit 1
+          fi
+
+          case $VERSION in
+            *alpha*) release=alpha ;;
+            *beta*) release=beta ;;
+            *) release=release ;;
+          esac
+          jq -n --rawfile notes notes.md --arg name "$TITLE $VERSION" --arg release "$release" --arg ids "$ids" \
+            '{displayName: $name, changelog: $notes, changelogType: "markdown", releaseType: $release,
+              gameVersions: ($ids | split(" ") | map(select(. != "") | tonumber) | unique)}' > metadata.json
+          if [ "$PUBLISH" != true ]; then
+            echo "Setup looks good for $VERSION. Nothing was published, because this was only a check."
+          fi
+      - name: Publish on GitHub
+        if: env.PUBLISH == 'true'
+        run: |
+          tag="v$VERSION"
+          if gh release view "$tag" > /dev/null 2>&1; then
+            gh release edit "$tag" --title "$TITLE $VERSION" --notes-file notes.md
+            gh release upload "$tag" "$ADDON-$VERSION.zip" --clobber
+          else
+            gh release create "$tag" "$ADDON-$VERSION.zip" --target "$GITHUB_SHA" --title "$TITLE $VERSION" --notes-file notes.md
+          fi
+        env:
+          GH_TOKEN: ${{ github.token }}
+      - name: Upload to CurseForge
+        if: env.PUBLISH == 'true'
+        env:
+          CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
+        run: |
+          api=https://wow.curseforge.com/api
+          # Not retried, so a slow reply can't upload the same file twice
+          status=$(curl -sS -o result.json -w '%{http_code}' -H "X-Api-Token: $CF_API_TOKEN" \
+            -F "metadata=<metadata.json" -F "file=@$ADDON-$VERSION.zip" \
+            "$api/projects/$CF_PROJECT_ID/upload-file")
+          if [ "$status" != 200 ]; then
+            echo "::error::CurseForge refused the upload ($status)"
+            head -c 2000 result.json
+            exit 1
+          fi
+          echo "Uploaded $TITLE $VERSION as file $(jq -r .id result.json)"
