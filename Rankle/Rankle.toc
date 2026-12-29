@@ -1,0 +1,21 @@
+## Interface: 16001
+## Title: |cffd9a441Rank|r|cfff2e6c8le|r
+## Notes: See what you can train and what it costs, buy it in one click, and never cast an old rank again.
+## Author: PhearsumDev
+## Version: 0.7.3
+## SavedVariables: RankleDB
+## IconTexture: Interface\AddOns\Rankle\icon
+## AddonCompartmentFunc: Rankle_OnAddonCompartmentClick
+## X-Category: Combat
+
+Settings.lua
+Rankle.lua
+Data.lua
+Places.lua
+UI.lua
+Planner.lua
+Skills.lua
+Trainer.lua
+Pages.lua
+Options.lua
+Window.lua
